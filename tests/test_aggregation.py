@@ -79,3 +79,62 @@ def test_bachelier_event_types() -> None:
         event = FeedEvent(type=kind, id="1", data={}, token="1")
         assert normalize("trading", event, "bachelier") is not None
         assert normalize("contest", event) is None
+
+
+async def test_snapshot_splits_when_item_limit_reached(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    import pytest
+
+    from kcpc_daemon import outbox
+    from kcpc_daemon.config import Config, FeedConfig, RouteConfig
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    monkeypatch.setattr(outbox, "MAX_SNAPSHOT_ITEMS", 2)
+    Config(
+        feeds=[
+            FeedConfig(id="trading", url="https://example.com/feed", source="bachelier")
+        ],
+        routes=[
+            RouteConfig(
+                competition_id="trading", community="club", event_types=["trades"]
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="unsupported event_types"):
+        Config(
+            feeds=[
+                FeedConfig(
+                    id="trading", url="https://example.com/feed", source="bachelier"
+                )
+            ],
+            routes=[
+                RouteConfig(
+                    competition_id="trading",
+                    community="club",
+                    event_types=["submissions"],
+                )
+            ],
+        )
+    async with aiosqlite.connect(tmp_path / "db") as db:
+        await initialize(db)
+        lock = asyncio.Lock()
+        for idx in range(3):
+            event = normalize(
+                "trading",
+                FeedEvent(
+                    type="trades", id=f"t{idx}", data={"qty": idx}, token=str(idx)
+                ),
+                "bachelier",
+            )
+            assert event is not None
+            await record_event(db, lock, "trading", str(idx), event, "club", 60)
+        async with db.execute(
+            "SELECT payload, aggregate_key FROM outbox ORDER BY rowid"
+        ) as cursor:
+            rows = await cursor.fetchall()
+        assert len(rows) == 2
+        assert rows[0][1] is None
+        assert json.loads(rows[0][0])["data"]["count"] == 2
+        assert rows[1][1] is not None
+        assert json.loads(rows[1][0])["data"]["count"] == 1

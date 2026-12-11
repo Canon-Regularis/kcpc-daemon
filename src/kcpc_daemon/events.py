@@ -1,27 +1,23 @@
-"""Code Court event normalization and community routing."""
+"""Competition event normalization and community routing."""
 
 import hashlib
 import json
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
-from kcpc_daemon.config import RouteConfig
+from kcpc_daemon.config import BACHELIER_TYPES, CODE_COURT_TYPES, RouteConfig
 
 
 class FeedEvent(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    type: StrictStr
-    id: StrictStr
+    type: StrictStr = Field(min_length=1)
+    id: StrictStr = Field(min_length=1)
     data: dict[str, object] | None
-    token: StrictStr
+    token: StrictStr = Field(min_length=1)
 
 
-CODE_COURT_TYPES = frozenset(
-    {"contests", "state", "problems", "teams", "submissions", "judgements", "awards"}
-)
-BACHELIER_TYPES = frozenset({"prices", "trades", "market_events", "leaderboard"})
 TELEMETRY_TYPES = frozenset({"prices", "trades"})
 
 

@@ -24,6 +24,8 @@ async def run_feed(
     database: aiosqlite.Connection,
     routes: list[RouteConfig] | None = None,
     lock: asyncio.Lock | None = None,
+    *,
+    wakeup: asyncio.Event | None = None,
 ) -> None:
     """Reconnect forever; only validated events advance the durable cursor."""
     delay = 1.0
@@ -59,6 +61,7 @@ async def run_feed(
                             if len(line) > MAX_EVENT_LINE_BYTES:
                                 raise ValueError("Feed event line too long")
                             if not line.strip():
+                                delay = 1.0
                                 continue
                             event = FeedEvent.model_validate(
                                 json.loads(
@@ -77,6 +80,7 @@ async def run_feed(
                                 normalized,
                                 community,
                                 feed.aggregation_seconds,
+                                wakeup=wakeup,
                             )
                             logger.info(
                                 "Feed event received competition_id=%s object_id=%s type=%s community=%s event_id=%s",
@@ -96,8 +100,16 @@ async def run_feed(
                 ValueError,
                 RecursionError,
             ) as exc:
-                logger.warning(
-                    "Feed error feed_id=%s error=%s", feed.id, type(exc).__name__
-                )
+                if isinstance(exc, httpx.HTTPStatusError):
+                    logger.warning(
+                        "Feed error feed_id=%s error=%s status=%s",
+                        feed.id,
+                        type(exc).__name__,
+                        exc.response.status_code,
+                    )
+                else:
+                    logger.warning(
+                        "Feed error feed_id=%s error=%s", feed.id, type(exc).__name__
+                    )
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60.0)
