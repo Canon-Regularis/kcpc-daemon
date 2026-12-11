@@ -1,6 +1,9 @@
+"""Tests for CLICS-style NDJSON feed consumption and resume cursor handling."""
+
 import asyncio
 import gzip
 import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import aiosqlite
@@ -11,7 +14,11 @@ from kcpc_daemon.config import Config, FeedConfig
 from kcpc_daemon.feed import MAX_EVENT_LINE_BYTES, run_feed
 
 
-async def test_feed_reconnect_and_restart(tmp_path: Path) -> None:
+async def test_feed_reconnect_and_restart(
+    tmp_path: Path,
+    start_server: Callable[[web.Application], Awaitable[int]],
+) -> None:
+    """Feed resumes from the last persisted cursor across disconnects and restarts."""
     requests: list[str | None] = []
     completed = asyncio.Event()
 
@@ -38,47 +45,43 @@ async def test_feed_reconnect_and_restart(tmp_path: Path) -> None:
 
     app = web.Application()
     app.router.add_get("/feed", feed)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    assert site._server is not None
-    port = site._server.sockets[0].getsockname()[1]
+    port = await start_server(app)
     db_path = tmp_path / "db"
     config = FeedConfig(id="contest", url=f"http://127.0.0.1:{port}/feed?key=secret")
-    try:
-        async with aiosqlite.connect(db_path) as db:
-            await db.execute(
-                "CREATE TABLE feed_cursors (feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
-            )
-            await db.commit()
-            task = asyncio.create_task(run_feed(config, db))
-            try:
-                await asyncio.wait_for(completed.wait(), 4)
-                for _ in range(100):
-                    async with db.execute("SELECT token FROM feed_cursors") as cursor:
-                        row = await cursor.fetchone()
-                    if row == ("two",):
-                        break
-                    await asyncio.sleep(0.01)
-                assert row == ("two",)
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-        completed.clear()
-        async with aiosqlite.connect(db_path) as db:
-            task = asyncio.create_task(run_feed(config, db))
-            try:
-                await asyncio.wait_for(completed.wait(), 3)
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-        assert requests[:3] == [None, "one", "two"]
-    finally:
-        await runner.cleanup()
+
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            "CREATE TABLE feed_cursors (feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
+        )
+        await db.commit()
+        task = asyncio.create_task(run_feed(config, db))
+        try:
+            await asyncio.wait_for(completed.wait(), 4)
+            row = None
+            for _ in range(100):
+                async with db.execute("SELECT token FROM feed_cursors") as cursor:
+                    row = await cursor.fetchone()
+                if row == ("two",):
+                    break
+                await asyncio.sleep(0.01)
+            assert row == ("two",)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    completed.clear()
+    async with aiosqlite.connect(db_path) as db:
+        task = asyncio.create_task(run_feed(config, db))
+        try:
+            await asyncio.wait_for(completed.wait(), 3)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert requests[:3] == [None, "one", "two"]
 
 
 def test_duplicate_feed_ids_rejected() -> None:
+    """Config rejects duplicate feed identifiers."""
     with pytest.raises(ValueError, match="unique"):
         Config(
             feeds=[
@@ -89,6 +92,7 @@ def test_duplicate_feed_ids_rejected() -> None:
 
 
 def test_non_finite_read_timeout_rejected() -> None:
+    """FeedConfig rejects non-finite read timeouts such as infinity."""
     with pytest.raises(ValueError):
         FeedConfig(
             id="x",
@@ -112,8 +116,11 @@ def test_non_finite_read_timeout_rejected() -> None:
     ],
 )
 async def test_invalid_event_does_not_advance_cursor(
-    tmp_path: Path, invalid: bytes
+    tmp_path: Path,
+    invalid: bytes,
+    start_server: Callable[[web.Application], Awaitable[int]],
 ) -> None:
+    """Malformed, empty-token, deeply nested, or oversized events do not advance cursor."""
     requests: list[str | None] = []
     retried = asyncio.Event()
 
@@ -129,32 +136,28 @@ async def test_invalid_event_does_not_advance_cursor(
 
     app = web.Application()
     app.router.add_get("/", feed)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    assert site._server is not None
-    port = site._server.sockets[0].getsockname()[1]
-    try:
-        async with aiosqlite.connect(tmp_path / "db") as db:
-            await db.execute(
-                "CREATE TABLE feed_cursors (feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
-            )
-            await db.commit()
-            task = asyncio.create_task(
-                run_feed(FeedConfig(id="x", url=f"http://127.0.0.1:{port}/"), db)
-            )
-            try:
-                await asyncio.wait_for(retried.wait(), 4)
-                assert requests[:2] == [None, "good"]
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-    finally:
-        await runner.cleanup()
+    port = await start_server(app)
+    async with aiosqlite.connect(tmp_path / "db") as db:
+        await db.execute(
+            "CREATE TABLE feed_cursors (feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
+        )
+        await db.commit()
+        task = asyncio.create_task(
+            run_feed(FeedConfig(id="x", url=f"http://127.0.0.1:{port}/"), db)
+        )
+        try:
+            await asyncio.wait_for(retried.wait(), 4)
+            assert requests[:2] == [None, "good"]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_compressed_feed_retries_without_advancing_cursor(tmp_path: Path) -> None:
+async def test_compressed_feed_retries_without_advancing_cursor(
+    tmp_path: Path,
+    start_server: Callable[[web.Application], Awaitable[int]],
+) -> None:
+    """Compressed responses are rejected before body reads without moving the cursor."""
     requests: list[str | None] = []
     retried = asyncio.Event()
 
@@ -175,32 +178,28 @@ async def test_compressed_feed_retries_without_advancing_cursor(tmp_path: Path) 
 
     app = web.Application()
     app.router.add_get("/", feed)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    assert site._server is not None
-    port = site._server.sockets[0].getsockname()[1]
-    try:
-        async with aiosqlite.connect(tmp_path / "db") as db:
-            await db.execute(
-                "CREATE TABLE feed_cursors (feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
-            )
-            await db.commit()
-            task = asyncio.create_task(
-                run_feed(FeedConfig(id="x", url=f"http://127.0.0.1:{port}/"), db)
-            )
-            try:
-                await asyncio.wait_for(retried.wait(), 5)
-                assert requests[:3] == [None, "good", "good"]
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-    finally:
-        await runner.cleanup()
+    port = await start_server(app)
+    async with aiosqlite.connect(tmp_path / "db") as db:
+        await db.execute(
+            "CREATE TABLE feed_cursors (feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
+        )
+        await db.commit()
+        task = asyncio.create_task(
+            run_feed(FeedConfig(id="x", url=f"http://127.0.0.1:{port}/"), db)
+        )
+        try:
+            await asyncio.wait_for(retried.wait(), 5)
+            assert requests[:3] == [None, "good", "good"]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_silent_feed_times_out_and_reconnects(tmp_path: Path) -> None:
+async def test_silent_feed_times_out_and_reconnects(
+    tmp_path: Path,
+    start_server: Callable[[web.Application], Awaitable[int]],
+) -> None:
+    """A feed that stops sending bytes triggers a read timeout and reconnects."""
     connected = 0
     reconnected = asyncio.Event()
     release = asyncio.Event()
@@ -217,12 +216,7 @@ async def test_silent_feed_times_out_and_reconnects(tmp_path: Path) -> None:
 
     app = web.Application()
     app.router.add_get("/", feed)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    assert site._server is not None
-    port = site._server.sockets[0].getsockname()[1]
+    port = await start_server(app)
     try:
         async with aiosqlite.connect(tmp_path / "db") as db:
             await db.execute(
@@ -246,12 +240,14 @@ async def test_silent_feed_times_out_and_reconnects(tmp_path: Path) -> None:
                 await asyncio.gather(task, return_exceptions=True)
     finally:
         release.set()
-        await runner.cleanup()
 
 
 async def test_keepalive_resets_backoff_and_status_logged(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    start_server: Callable[[web.Application], Awaitable[int]],
 ) -> None:
+    """Keepalive lines reset reconnect backoff and HTTP status codes are logged."""
     calls = 0
     done = asyncio.Event()
 
@@ -267,28 +263,20 @@ async def test_keepalive_resets_backoff_and_status_logged(
 
     app = web.Application()
     app.router.add_get("/", feed)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    assert site._server is not None
-    port = site._server.sockets[0].getsockname()[1]
-    try:
-        async with aiosqlite.connect(tmp_path / "db") as db:
-            await db.execute(
-                "CREATE TABLE feed_cursors (feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
+    port = await start_server(app)
+    async with aiosqlite.connect(tmp_path / "db") as db:
+        await db.execute(
+            "CREATE TABLE feed_cursors (feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
+        )
+        await db.commit()
+        with caplog.at_level("WARNING"):
+            task = asyncio.create_task(
+                run_feed(FeedConfig(id="x", url=f"http://127.0.0.1:{port}/"), db)
             )
-            await db.commit()
-            with caplog.at_level("WARNING"):
-                task = asyncio.create_task(
-                    run_feed(FeedConfig(id="x", url=f"http://127.0.0.1:{port}/"), db)
-                )
-                try:
-                    # 1s after 503 + 1s after keepalive (would be 2s without reset)
-                    await asyncio.wait_for(done.wait(), 2.8)
-                finally:
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-        assert "status=503" in caplog.text
-    finally:
-        await runner.cleanup()
+            try:
+                # 1s after 503 + 1s after keepalive (would be 2s without reset)
+                await asyncio.wait_for(done.wait(), 2.8)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    assert "status=503" in caplog.text

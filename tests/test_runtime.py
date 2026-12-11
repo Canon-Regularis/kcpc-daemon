@@ -1,19 +1,24 @@
+"""Tests for runtime CLI validation, HTTP endpoints, metrics, and shutdown."""
+
 import asyncio
 import os
 import signal
-import socket
 import sys
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import aiohttp
 import pytest
+from aiohttp import web
 from pydantic import ValidationError
 
 from kcpc_daemon.config import Config, FeedConfig, load_config
 from kcpc_daemon.main import main, serve
+from kcpc_daemon.monitor import Monitor
 
 
 def test_config_validation(tmp_path: Path) -> None:
+    """YAML config loader validates defaults, ranges, unknown keys, and mapping type."""
     path = tmp_path / "config.yaml"
     path.write_text("port: 1234\nlog_level: DEBUG\n")
     assert load_config(path).port == 1234
@@ -39,7 +44,7 @@ def test_config_validation(tmp_path: Path) -> None:
         ),
     ],
 )
-def test_cli_validation_hides_token(
+def test_cli_validation_hides_token(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -47,6 +52,7 @@ def test_cli_validation_hides_token(
     extra: str,
     expected: str,
 ) -> None:
+    """CLI validation errors omit raw config input so secrets never appear in stderr."""
     path = tmp_path / "config.yaml"
     path.write_text(f"bot:\n  url: https://example.com\n  token: '{token}'\n{extra}")
     monkeypatch.setattr(sys, "argv", ["kcpc-daemon", "--config", str(path)])
@@ -61,6 +67,7 @@ def test_cli_validation_hides_token(
 def test_cli_yaml_error_hides_token(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """Malformed YAML errors suppress source snippets that could leak secrets."""
     path = tmp_path / "config.yaml"
     path.write_text("bot:\n  token: secret: value\n")
     monkeypatch.setattr(sys, "argv", ["kcpc-daemon", "--config", str(path)])
@@ -72,10 +79,11 @@ def test_cli_yaml_error_hides_token(
     assert "secret" not in stderr
 
 
-async def test_health_and_shutdown(tmp_path: Path) -> None:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+async def test_health_and_shutdown(
+    tmp_path: Path, free_port: Callable[[], int]
+) -> None:
+    """Daemon serves /health, /ready, and /metrics and stops cleanly on stop event."""
+    port = free_port()
     config = Config(port=port, database_path=tmp_path / "data" / "db.sqlite")
     stop = asyncio.Event()
     task = asyncio.create_task(serve(config, stop))
@@ -111,13 +119,12 @@ async def test_health_and_shutdown(tmp_path: Path) -> None:
             await session.get(f"http://127.0.0.1:{port}/health")
 
 
-async def test_unavailable_feed_is_not_ready(tmp_path: Path) -> None:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        feed_port = sock.getsockname()[1]
+async def test_unavailable_feed_is_not_ready(
+    tmp_path: Path, free_port: Callable[[], int]
+) -> None:
+    """Readiness returns 503 and connected gauge is 0 when a feed is unreachable."""
+    port = free_port()
+    feed_port = free_port()
     config = Config(
         port=port,
         database_path=tmp_path / "db",
@@ -147,16 +154,18 @@ async def test_unavailable_feed_is_not_ready(tmp_path: Path) -> None:
 
 
 async def test_database_failure_prevents_start(tmp_path: Path) -> None:
+    """Startup fails with OSError when the database parent path is invalid."""
     blocker = tmp_path / "file"
     blocker.write_text("not a directory")
     with pytest.raises(OSError):
         await serve(Config(database_path=blocker / "db"), asyncio.Event())
 
 
-async def test_sigterm_stops_process(tmp_path: Path) -> None:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+async def test_sigterm_stops_process(
+    tmp_path: Path, free_port: Callable[[], int]
+) -> None:
+    """Sending SIGTERM terminates the daemon cleanly with exit code 0."""
+    port = free_port()
     config = tmp_path / "config.yaml"
     config.write_text(f"port: {port}\ndatabase_path: {tmp_path / 'db.sqlite'}\n")
     process = await asyncio.create_subprocess_exec(
@@ -172,7 +181,9 @@ async def test_sigterm_stops_process(tmp_path: Path) -> None:
         async with aiohttp.ClientSession() as session:
             for _ in range(200):
                 if process.returncode is not None:
-                    pytest.fail(f"daemon exited early: {await process.stderr.read()}")
+                    assert process.stderr is not None
+                    err = (await process.stderr.read()).decode(errors="replace")
+                    pytest.fail(f"daemon exited early: {err}")
                 try:
                     async with session.get(f"http://127.0.0.1:{port}/health"):
                         break
@@ -189,9 +200,12 @@ async def test_sigterm_stops_process(tmp_path: Path) -> None:
             await process.wait()
 
 
-async def test_silent_connected_feed_is_not_ready(tmp_path: Path) -> None:
-    from aiohttp import web
-
+async def test_silent_connected_feed_is_not_ready(
+    tmp_path: Path,
+    free_port: Callable[[], int],
+    start_server: Callable[[web.Application], Awaitable[int]],
+) -> None:
+    """A connected feed that has not sent any bytes reports connected=1 but ready=503."""
     connected = asyncio.Event()
     release = asyncio.Event()
 
@@ -204,15 +218,8 @@ async def test_silent_connected_feed_is_not_ready(tmp_path: Path) -> None:
 
     app = web.Application()
     app.router.add_get("/feed", silent)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    assert site._server is not None
-    feed_port = site._server.sockets[0].getsockname()[1]
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    feed_port = await start_server(app)
+    port = free_port()
     config = Config(
         port=port,
         database_path=tmp_path / "db",
@@ -240,12 +247,10 @@ async def test_silent_connected_feed_is_not_ready(tmp_path: Path) -> None:
         release.set()
         stop.set()
         await asyncio.wait_for(task, 5)
-        await runner.cleanup()
 
 
 def test_monitor_keeps_activity_when_connection_changes() -> None:
-    from kcpc_daemon.monitor import Monitor
-
+    """Monitor preserves last activity timestamp across reconnects while clearing active."""
     monitor = Monitor({"contest": 60})
     monitor.connected.add("contest")
     monitor.touch("contest")
@@ -260,9 +265,10 @@ def test_monitor_keeps_activity_when_connection_changes() -> None:
 
 async def test_metrics_groups_families_and_ignores_corrupt_feed_activity(
     tmp_path: Path,
+    free_port: Callable[[], int],
+    start_server: Callable[[web.Application], Awaitable[int]],
 ) -> None:
-    from aiohttp import web
-
+    """Prometheus output groups metric families contiguously and ignores corrupt lines."""
     release = asyncio.Event()
     bad_hits = asyncio.Event()
 
@@ -281,15 +287,8 @@ async def test_metrics_groups_families_and_ignores_corrupt_feed_activity(
     app.router.add_get("/ok1", healthy)
     app.router.add_get("/ok2", healthy)
     app.router.add_get("/bad", corrupt)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    assert site._server is not None
-    feed_port = site._server.sockets[0].getsockname()[1]
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    feed_port = await start_server(app)
+    port = free_port()
     config = Config(
         port=port,
         database_path=tmp_path / "db",
@@ -317,7 +316,6 @@ async def test_metrics_groups_families_and_ignores_corrupt_feed_activity(
                         break
                     await asyncio.sleep(0.02)
             assert 'kcpc_feed_idle_seconds{feed_id="bad"}' not in text
-            # Verify metric families are grouped contiguously (not interleaved)
             connected_idxs = [
                 i
                 for i, line in enumerate(text.splitlines())
@@ -337,4 +335,3 @@ async def test_metrics_groups_families_and_ignores_corrupt_feed_activity(
         release.set()
         stop.set()
         await asyncio.wait_for(task, 5)
-        await runner.cleanup()
