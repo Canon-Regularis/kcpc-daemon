@@ -12,7 +12,7 @@ class FeedConfig(BaseModel):
 
     id: str = Field(min_length=1)
     url: HttpUrl
-    read_timeout_seconds: float = Field(default=60, gt=0)
+    read_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
 
 
 class Config(BaseModel):

@@ -6,7 +6,7 @@ import logging
 
 import aiosqlite
 import httpx
-from pydantic import BaseModel, ConfigDict, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 from kcpc_daemon.config import FeedConfig
 
@@ -21,10 +21,10 @@ def reject_constant(value: str) -> None:
 class FeedEvent(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    type: StrictStr
-    id: StrictStr
+    type: StrictStr = Field(min_length=1)
+    id: StrictStr = Field(min_length=1)
     data: dict[str, object] | None
-    token: StrictStr
+    token: StrictStr = Field(min_length=1)
 
 
 async def run_feed(feed: FeedConfig, database: aiosqlite.Connection) -> None:
@@ -58,6 +58,7 @@ async def run_feed(feed: FeedConfig, database: aiosqlite.Connection) -> None:
                             if len(line) > MAX_EVENT_LINE_BYTES:
                                 raise ValueError("Feed event line too long")
                             if not line.strip():
+                                delay = 1.0
                                 continue
                             event = FeedEvent.model_validate(
                                 json.loads(
@@ -86,8 +87,16 @@ async def run_feed(feed: FeedConfig, database: aiosqlite.Connection) -> None:
                 ValueError,
                 RecursionError,
             ) as exc:
-                logger.warning(
-                    "Feed error feed_id=%s error=%s", feed.id, type(exc).__name__
-                )
+                if isinstance(exc, httpx.HTTPStatusError):
+                    logger.warning(
+                        "Feed error feed_id=%s error=%s status=%s",
+                        feed.id,
+                        type(exc).__name__,
+                        exc.response.status_code,
+                    )
+                else:
+                    logger.warning(
+                        "Feed error feed_id=%s error=%s", feed.id, type(exc).__name__
+                    )
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60.0)
