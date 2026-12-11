@@ -41,3 +41,14 @@ def test_routes_require_known_unique_competitions() -> None:
         Config(feeds=[feed], routes=[route_config, route_config])
     with pytest.raises(ValueError, match="match a feed"):
         Config(routes=[route_config])
+    with pytest.raises(ValueError, match="unsupported event_types"):
+        Config(
+            feeds=[feed],
+            routes=[
+                RouteConfig(
+                    competition_id="contest",
+                    community="club",
+                    event_types=["submission"],
+                )
+            ],
+        )

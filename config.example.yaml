@@ -4,3 +4,6 @@ database_path: data/daemon.sqlite3
 log_level: INFO
 feeds: []
 routes: []
+# bot:
+#   url: http://127.0.0.1:9001/internal/events
+#   token: replace-with-shared-secret

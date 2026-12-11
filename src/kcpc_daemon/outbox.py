@@ -13,6 +13,8 @@ logger = logging.getLogger(__name__)
 
 
 async def initialize(database: aiosqlite.Connection) -> None:
+    await database.execute("PRAGMA journal_mode=WAL")
+    await database.execute("PRAGMA busy_timeout=5000")
     await database.execute(
         "CREATE TABLE IF NOT EXISTS feed_cursors (feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
     )
@@ -29,7 +31,10 @@ async def record_event(
     token: str,
     event: NormalizedEvent | None,
     community: str | None,
+    *,
+    wakeup: asyncio.Event | None = None,
 ) -> None:
+    queued = False
     async with lock:
         try:
             if event is not None and community is not None:
@@ -37,6 +42,7 @@ async def record_event(
                     "INSERT OR IGNORE INTO outbox (event_id, community, payload) VALUES (?, ?, ?)",
                     (event.event_id, community, event.model_dump_json()),
                 )
+                queued = True
             await database.execute(
                 "INSERT INTO feed_cursors (feed_id, token) VALUES (?, ?) "
                 "ON CONFLICT(feed_id) DO UPDATE SET token = excluded.token",
@@ -46,14 +52,47 @@ async def record_event(
         except BaseException:
             await database.rollback()
             raise
+    if queued and wakeup is not None:
+        wakeup.set()
+
+
+async def _wait_for(
+    timeout: float,
+    stop: asyncio.Event | None = None,
+    wakeup: asyncio.Event | None = None,
+) -> None:
+    events = [event for event in (stop, wakeup) if event is not None]
+    if not events:
+        await asyncio.sleep(timeout)
+        return
+    if any(event.is_set() for event in events):
+        if wakeup is not None:
+            wakeup.clear()
+        return
+    waiters = [asyncio.create_task(event.wait()) for event in events]
+    try:
+        await asyncio.wait(
+            waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+        )
+    finally:
+        for waiter in waiters:
+            waiter.cancel()
+        await asyncio.gather(*waiters, return_exceptions=True)
+    if wakeup is not None:
+        wakeup.clear()
 
 
 async def deliver(
-    database: aiosqlite.Connection, lock: asyncio.Lock, bot: BotConfig
+    database: aiosqlite.Connection,
+    lock: asyncio.Lock,
+    bot: BotConfig,
+    *,
+    wakeup: asyncio.Event | None = None,
+    stop: asyncio.Event | None = None,
 ) -> None:
     delay = 1.0
     async with httpx.AsyncClient(timeout=10.0) as client:
-        while True:
+        while stop is None or not stop.is_set():
             async with (
                 lock,
                 database.execute(
@@ -62,7 +101,7 @@ async def deliver(
             ):
                 row = await cursor.fetchone()
             if row is None:
-                await asyncio.sleep(1)
+                await _wait_for(1.0, stop=stop, wakeup=wakeup)
                 continue
             event_id, community, payload = row
             try:
@@ -78,13 +117,22 @@ async def deliver(
                 )
                 response.raise_for_status()
             except httpx.HTTPError as exc:
-                logger.warning(
-                    "Bot delivery failed event_id=%s community=%s error=%s",
-                    event_id,
-                    community,
-                    type(exc).__name__,
-                )
-                await asyncio.sleep(delay)
+                if isinstance(exc, httpx.HTTPStatusError):
+                    logger.warning(
+                        "Bot delivery failed event_id=%s community=%s error=%s status=%s",
+                        event_id,
+                        community,
+                        type(exc).__name__,
+                        exc.response.status_code,
+                    )
+                else:
+                    logger.warning(
+                        "Bot delivery failed event_id=%s community=%s error=%s",
+                        event_id,
+                        community,
+                        type(exc).__name__,
+                    )
+                await _wait_for(delay, stop=stop)
                 delay = min(delay * 2, 60.0)
                 continue
             async with lock:
