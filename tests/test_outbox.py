@@ -107,3 +107,66 @@ async def test_record_rolls_back_cursor_when_outbox_fails(tmp_path: Path) -> Non
             await record_event(db, asyncio.Lock(), "contest", "1", event, "club")
         async with db.execute("SELECT * FROM feed_cursors") as cursor:
             assert await cursor.fetchall() == []
+
+
+async def test_wal_mode_wakeup_and_graceful_drain(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    attempts = 0
+
+    async def bot(_request: web.Request) -> web.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return web.Response(status=503)
+        started.set()
+        await release.wait()
+        return web.Response(status=204)
+
+    app = web.Application()
+    app.router.add_post("/ingest", bot)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        async with aiosqlite.connect(tmp_path / "db") as db:
+            await initialize(db)
+            async with db.execute("PRAGMA journal_mode") as cursor:
+                mode = await cursor.fetchone()
+            assert mode is not None and mode[0].lower() == "wal"
+            lock = asyncio.Lock()
+            wakeup = asyncio.Event()
+            stop = asyncio.Event()
+            with caplog.at_level("WARNING"):
+                task = asyncio.create_task(
+                    deliver(
+                        db,
+                        lock,
+                        BotConfig(url=f"http://127.0.0.1:{port}/ingest", token="sec"),
+                        wakeup=wakeup,
+                        stop=stop,
+                    )
+                )
+                await asyncio.sleep(0.05)
+                event = normalize(
+                    "contest", FeedEvent(type="teams", id="a", data={}, token="1")
+                )
+                assert event is not None
+                await record_event(
+                    db, lock, "contest", "1", event, "club", wakeup=wakeup
+                )
+                await asyncio.wait_for(started.wait(), 3)
+                stop.set()
+                release.set()
+                await asyncio.wait_for(task, 3)
+            async with db.execute("SELECT count(*) FROM outbox") as cursor:
+                assert await cursor.fetchone() == (0,)
+        assert "status=503" in caplog.text
+    finally:
+        release.set()
+        await runner.cleanup()

@@ -24,6 +24,8 @@ async def run_feed(
     database: aiosqlite.Connection,
     routes: list[RouteConfig] | None = None,
     lock: asyncio.Lock | None = None,
+    *,
+    wakeup: asyncio.Event | None = None,
 ) -> None:
     """Reconnect forever; only validated events advance the durable cursor."""
     delay = 1.0
@@ -77,6 +79,7 @@ async def run_feed(
                                 event.token,
                                 normalized,
                                 community,
+                                wakeup=wakeup,
                             )
                             logger.info(
                                 "Feed event received competition_id=%s object_id=%s type=%s community=%s event_id=%s",
