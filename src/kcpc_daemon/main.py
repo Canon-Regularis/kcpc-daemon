@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import logging
 import signal
+import time
 from pathlib import Path
 
 import aiosqlite
@@ -13,9 +14,19 @@ from pydantic import ValidationError
 
 from kcpc_daemon.config import Config, load_config
 from kcpc_daemon.feed import run_feed
+from kcpc_daemon.monitor import Monitor
 from kcpc_daemon.outbox import deliver, initialize
 
 logger = logging.getLogger(__name__)
+
+
+def _prom_label(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
 
 
 async def health(_request: web.Request) -> web.Response:
@@ -27,9 +38,65 @@ async def serve(config: Config, stop: asyncio.Event) -> None:
     async with aiosqlite.connect(config.database_path) as database:
         await initialize(database)
         lock = asyncio.Lock()
+        monitor = Monitor({feed.id: feed.read_timeout_seconds for feed in config.feeds})
         wakeup = asyncio.Event()
         app = web.Application()
         app.router.add_get("/health", health)
+
+        async def ready(_request: web.Request) -> web.Response:
+            ready_now = all(monitor.alive(feed.id) for feed in config.feeds)
+            return web.json_response(
+                {"status": "ready" if ready_now else "not ready"},
+                status=200 if ready_now else 503,
+            )
+
+        async def metrics(_request: web.Request) -> web.Response:
+            async with lock, database.execute("SELECT count(*) FROM outbox") as cursor:
+                row = await cursor.fetchone()
+            assert row is not None
+            lines = [
+                "# HELP kcpc_outbox_depth Number of queued deliveries in the outbox.",
+                "# TYPE kcpc_outbox_depth gauge",
+                f"kcpc_outbox_depth {row[0]}",
+                "# HELP kcpc_handoff_failures_total Total failed Bot delivery attempts since process start.",
+                "# TYPE kcpc_handoff_failures_total counter",
+                f"kcpc_handoff_failures_total {monitor.handoff_failures}",
+            ]
+            if config.feeds:
+                lines.extend(
+                    [
+                        "# HELP kcpc_feed_connected Whether a feed stream is currently connected.",
+                        "# TYPE kcpc_feed_connected gauge",
+                    ]
+                )
+                for feed in config.feeds:
+                    label = _prom_label(feed.id)
+                    lines.append(
+                        f'kcpc_feed_connected{{feed_id="{label}"}} {int(feed.id in monitor.connected)}'
+                    )
+                active_feeds = [
+                    feed for feed in config.feeds if feed.id in monitor.activity
+                ]
+                if active_feeds:
+                    lines.extend(
+                        [
+                            "# HELP kcpc_feed_idle_seconds Seconds since the last valid keepalive or event on a feed.",
+                            "# TYPE kcpc_feed_idle_seconds gauge",
+                        ]
+                    )
+                    now_mono = time.monotonic()
+                    for feed in active_feeds:
+                        label = _prom_label(feed.id)
+                        lines.append(
+                            f'kcpc_feed_idle_seconds{{feed_id="{label}"}} {max(0.0, now_mono - monitor.activity[feed.id]):.3f}'
+                        )
+            return web.Response(
+                text="\n".join(lines) + "\n",
+                headers={"Content-Type": "text/plain; version=0.0.4; charset=utf-8"},
+            )
+
+        app.router.add_get("/ready", ready)
+        app.router.add_get("/metrics", metrics)
         runner = web.AppRunner(app, handle_signals=False)
         await runner.setup()
         feed_tasks: list[asyncio.Task[None]] = []
@@ -41,14 +108,18 @@ async def serve(config: Config, stop: asyncio.Event) -> None:
             logger.info("Daemon listening on %s:%s", config.host, config.port)
             feed_tasks = [
                 asyncio.create_task(
-                    run_feed(feed, database, config.routes, lock, wakeup=wakeup)
+                    run_feed(
+                        feed, database, config.routes, lock, monitor, wakeup=wakeup
+                    )
                 )
                 for feed in config.feeds
             ]
             tasks = list(feed_tasks)
             if config.bot is not None:
                 deliver_task = asyncio.create_task(
-                    deliver(database, lock, config.bot, wakeup=wakeup, stop=stop)
+                    deliver(
+                        database, lock, config.bot, monitor, wakeup=wakeup, stop=stop
+                    )
                 )
                 tasks.append(deliver_task)
             stop_task = asyncio.create_task(stop.wait())

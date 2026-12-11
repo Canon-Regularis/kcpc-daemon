@@ -12,6 +12,7 @@ import httpx
 
 from kcpc_daemon.config import BotConfig
 from kcpc_daemon.events import TELEMETRY_TYPES, NormalizedEvent
+from kcpc_daemon.monitor import Monitor
 
 logger = logging.getLogger(__name__)
 MAX_SNAPSHOT_ITEMS = 500
@@ -227,6 +228,7 @@ async def deliver(
     database: aiosqlite.Connection,
     lock: asyncio.Lock,
     bot: BotConfig,
+    monitor: Monitor | None = None,
     *,
     wakeup: asyncio.Event | None = None,
     stop: asyncio.Event | None = None,
@@ -285,6 +287,8 @@ async def deliver(
                         )
                         response.raise_for_status()
                     except httpx.HTTPError as exc:
+                        if monitor is not None:
+                            monitor.handoff_failures += 1
                         if isinstance(exc, httpx.HTTPStatusError):
                             logger.warning(
                                 "Bot delivery failed event_id=%s community=%s error=%s status=%s",

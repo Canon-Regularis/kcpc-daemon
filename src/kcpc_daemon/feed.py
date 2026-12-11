@@ -9,6 +9,7 @@ import httpx
 
 from kcpc_daemon.config import FeedConfig, RouteConfig
 from kcpc_daemon.events import FeedEvent, normalize, route
+from kcpc_daemon.monitor import Monitor
 from kcpc_daemon.outbox import record_event
 
 logger = logging.getLogger(__name__)
@@ -24,6 +25,7 @@ async def run_feed(
     database: aiosqlite.Connection,
     routes: list[RouteConfig] | None = None,
     lock: asyncio.Lock | None = None,
+    monitor: Monitor | None = None,
     *,
     wakeup: asyncio.Event | None = None,
 ) -> None:
@@ -53,6 +55,9 @@ async def run_feed(
                         != "identity"
                     ):
                         raise ValueError("Compressed feed response")
+                    if monitor is not None:
+                        monitor.connected.add(feed.id)
+                        monitor.active.discard(feed.id)
                     buffer = b""
                     async for chunk in response.aiter_bytes():
                         buffer += chunk
@@ -61,6 +66,8 @@ async def run_feed(
                             if len(line) > MAX_EVENT_LINE_BYTES:
                                 raise ValueError("Feed event line too long")
                             if not line.strip():
+                                if monitor is not None:
+                                    monitor.touch(feed.id)
                                 delay = 1.0
                                 continue
                             event = FeedEvent.model_validate(
@@ -90,6 +97,8 @@ async def run_feed(
                                 communities,
                                 normalized.event_id if normalized else None,
                             )
+                            if monitor is not None:
+                                monitor.touch(feed.id)
                             delay = 1.0
                         if len(buffer) > MAX_EVENT_LINE_BYTES:
                             raise ValueError("Feed event line too long")
@@ -111,5 +120,9 @@ async def run_feed(
                     logger.warning(
                         "Feed error feed_id=%s error=%s", feed.id, type(exc).__name__
                     )
+            finally:
+                if monitor is not None:
+                    monitor.connected.discard(feed.id)
+                    monitor.active.discard(feed.id)
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60.0)
