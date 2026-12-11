@@ -82,8 +82,10 @@ class Config(BaseModel):
     def unique_feed_ids(self) -> "Config":
         if len({feed.id for feed in self.feeds}) != len(self.feeds):
             raise ValueError("feed ids must be unique")
-        if len({route.competition_id for route in self.routes}) != len(self.routes):
-            raise ValueError("only one route per competition is supported")
+        if len(
+            {(route.competition_id, route.community) for route in self.routes}
+        ) != len(self.routes):
+            raise ValueError("routes must have unique competition and community pairs")
         feeds_by_id = {feed.id: feed for feed in self.feeds}
         for route in self.routes:
             feed = feeds_by_id.get(route.competition_id)

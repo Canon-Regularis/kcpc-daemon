@@ -1,6 +1,8 @@
 """Durable queue and authenticated, at-least-once Bot handoff."""
 
 import asyncio
+import hashlib
+import itertools
 import json
 import logging
 import time
@@ -45,7 +47,7 @@ async def initialize(database: aiosqlite.Connection) -> None:
         "CREATE TABLE IF NOT EXISTS feed_cursors (feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
     )
     await database.execute(
-        "CREATE TABLE IF NOT EXISTS outbox (event_id TEXT PRIMARY KEY, community TEXT NOT NULL, payload TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS outbox (event_id TEXT NOT NULL, community TEXT NOT NULL, payload TEXT NOT NULL, available_at REAL NOT NULL DEFAULT 0, aggregate_key TEXT, delivery_key TEXT NOT NULL, PRIMARY KEY(event_id, community))"
     )
     async with database.execute("PRAGMA table_info(outbox)") as cursor:
         columns = {row[1] for row in await cursor.fetchall()}
@@ -55,16 +57,60 @@ async def initialize(database: aiosqlite.Connection) -> None:
         )
     if "aggregate_key" not in columns:
         await database.execute("ALTER TABLE outbox ADD COLUMN aggregate_key TEXT")
+    if "delivery_key" not in columns:
+        await database.execute("BEGIN")
+        try:
+            await database.execute("ALTER TABLE outbox RENAME TO old_outbox")
+            await database.execute(
+                "CREATE TABLE outbox (event_id TEXT NOT NULL, community TEXT NOT NULL, payload TEXT NOT NULL, available_at REAL NOT NULL DEFAULT 0, aggregate_key TEXT, delivery_key TEXT NOT NULL, PRIMARY KEY(event_id, community))"
+            )
+            await database.execute(
+                "INSERT INTO outbox (event_id, community, payload, available_at, aggregate_key, delivery_key) "
+                "SELECT event_id, community, payload, available_at, aggregate_key, event_id FROM old_outbox ORDER BY rowid"
+            )
+            await database.execute("DROP TABLE old_outbox")
+            await database.commit()
+        except BaseException:
+            await database.rollback()
+            raise
+    await database.execute(
+        "CREATE INDEX IF NOT EXISTS idx_outbox_community ON outbox (community)"
+    )
     await database.execute(
         "CREATE INDEX IF NOT EXISTS idx_outbox_aggregate ON outbox (aggregate_key, available_at)"
     )
     await database.execute(
-        "CREATE TABLE IF NOT EXISTS telemetry_seen (event_id TEXT PRIMARY KEY)"
+        "CREATE TABLE IF NOT EXISTS telemetry_seen (event_id TEXT NOT NULL, community TEXT NOT NULL, PRIMARY KEY(event_id, community))"
     )
+    async with database.execute("PRAGMA table_info(telemetry_seen)") as cursor:
+        seen_columns = {row[1] for row in await cursor.fetchall()}
+    if "community" not in seen_columns:
+        await database.execute("BEGIN")
+        try:
+            await database.execute(
+                "ALTER TABLE telemetry_seen RENAME TO old_telemetry_seen"
+            )
+            await database.execute(
+                "CREATE TABLE telemetry_seen (event_id TEXT NOT NULL, community TEXT NOT NULL, PRIMARY KEY(event_id, community))"
+            )
+            await database.execute(
+                "INSERT INTO telemetry_seen (event_id, community) SELECT event_id, '' FROM old_telemetry_seen"
+            )
+            await database.execute("DROP TABLE old_telemetry_seen")
+            await database.commit()
+        except BaseException:
+            await database.rollback()
+            raise
     await database.execute(
-        "INSERT OR IGNORE INTO telemetry_seen SELECT event_id FROM outbox WHERE aggregate_key IS NOT NULL"
+        "INSERT OR IGNORE INTO telemetry_seen (event_id, community) SELECT event_id, community FROM outbox WHERE aggregate_key IS NOT NULL"
     )
     await database.commit()
+
+
+def delivery_key(event_id: str, community: str) -> str:
+    return hashlib.sha256(
+        json.dumps([event_id, community], ensure_ascii=False).encode()
+    ).hexdigest()
 
 
 async def record_event(
@@ -73,7 +119,7 @@ async def record_event(
     feed_id: str,
     token: str,
     event: NormalizedEvent | None,
-    community: str | None,
+    communities: list[str],
     aggregation_seconds: int = 60,
     *,
     wakeup: asyncio.Event | None = None,
@@ -81,21 +127,21 @@ async def record_event(
     queued = False
     async with lock:
         try:
-            if event is not None and community is not None:
+            for community in communities if event is not None else []:
+                assert event is not None
                 if event.source == "bachelier" and event.type in TELEMETRY_TYPES:
                     async with database.execute(
-                        "INSERT OR IGNORE INTO telemetry_seen (event_id) VALUES (?)",
+                        "SELECT 1 FROM telemetry_seen WHERE event_id = ? AND community = ''",
                         (event.event_id,),
                     ) as cursor:
-                        unseen = cursor.rowcount == 1
-                    if not unseen:
-                        await database.execute(
-                            "INSERT INTO feed_cursors (feed_id, token) VALUES (?, ?) "
-                            "ON CONFLICT(feed_id) DO UPDATE SET token = excluded.token",
-                            (feed_id, token),
-                        )
-                        await database.commit()
-                        return
+                        if await cursor.fetchone() is not None:
+                            continue
+                    async with database.execute(
+                        "INSERT OR IGNORE INTO telemetry_seen (event_id, community) VALUES (?, ?)",
+                        (event.event_id, community),
+                    ) as cursor:
+                        if cursor.rowcount != 1:
+                            continue
                     now = time.time()
                     key = json.dumps([feed_id, community, event.type])
                     async with database.execute(
@@ -110,30 +156,36 @@ async def record_event(
                     )
                     if existing is not None and merged is not None:
                         await database.execute(
-                            "UPDATE outbox SET payload = ? WHERE event_id = ?",
-                            (merged, existing[0]),
+                            "UPDATE outbox SET payload = ? WHERE event_id = ? AND community = ?",
+                            (merged, existing[0], community),
                         )
                     else:
                         if existing is not None:
                             await database.execute(
-                                "UPDATE outbox SET available_at = ?, aggregate_key = NULL WHERE event_id = ?",
-                                (now, existing[0]),
+                                "UPDATE outbox SET available_at = ?, aggregate_key = NULL WHERE event_id = ? AND community = ?",
+                                (now, existing[0], community),
                             )
                             queued = True
                         await database.execute(
-                            "INSERT OR IGNORE INTO outbox (event_id, community, payload, available_at, aggregate_key) VALUES (?, ?, ?, ?, ?)",
+                            "INSERT OR IGNORE INTO outbox (event_id, community, payload, available_at, aggregate_key, delivery_key) VALUES (?, ?, ?, ?, ?, ?)",
                             (
                                 event.event_id,
                                 community,
                                 _new_snapshot_payload(event),
                                 now + aggregation_seconds,
                                 key,
+                                delivery_key(event.event_id, community),
                             ),
                         )
                 else:
                     await database.execute(
-                        "INSERT OR IGNORE INTO outbox (event_id, community, payload) VALUES (?, ?, ?)",
-                        (event.event_id, community, event.model_dump_json()),
+                        "INSERT OR IGNORE INTO outbox (event_id, community, payload, delivery_key) VALUES (?, ?, ?, ?)",
+                        (
+                            event.event_id,
+                            community,
+                            event.model_dump_json(),
+                            delivery_key(event.event_id, community),
+                        ),
                     )
                     queued = True
             await database.execute(
@@ -159,8 +211,6 @@ async def _wait_for(
         await asyncio.sleep(timeout)
         return
     if any(event.is_set() for event in events):
-        if wakeup is not None:
-            wakeup.clear()
         return
     waiters = [asyncio.create_task(event.wait()) for event in events]
     try:
@@ -171,8 +221,6 @@ async def _wait_for(
         for waiter in waiters:
             waiter.cancel()
         await asyncio.gather(*waiters, return_exceptions=True)
-    if wakeup is not None:
-        wakeup.clear()
 
 
 async def deliver(
@@ -183,62 +231,100 @@ async def deliver(
     wakeup: asyncio.Event | None = None,
     stop: asyncio.Event | None = None,
 ) -> None:
-    delay = 1.0
+    retries: dict[str, float] = {}
+    in_flight: set[str] = set()
+    last_attempt: dict[str, int] = {}
+    sequence = itertools.count()
     async with httpx.AsyncClient(timeout=10.0) as client:
-        while stop is None or not stop.is_set():
-            async with lock:
-                async with database.execute(
-                    "SELECT event_id, community, payload, aggregate_key FROM outbox WHERE available_at <= ? ORDER BY rowid LIMIT 1",
-                    (time.time(),),
-                ) as cursor:
-                    row = await cursor.fetchone()
-                if row is not None and row[3] is not None:
-                    await database.execute(
-                        "UPDATE outbox SET aggregate_key = NULL WHERE event_id = ?",
-                        (row[0],),
+
+        async def worker() -> None:
+            while stop is None or not stop.is_set():
+                async with lock:
+                    now = time.time()
+                    async with database.execute(
+                        "SELECT o.event_id, o.community, o.payload, o.delivery_key, o.aggregate_key "
+                        "FROM outbox AS o WHERE o.available_at <= ? AND NOT EXISTS "
+                        "(SELECT 1 FROM outbox AS earlier WHERE earlier.community = o.community "
+                        "AND earlier.rowid < o.rowid "
+                        "AND (earlier.aggregate_key IS NULL OR earlier.available_at <= ?)) "
+                        "ORDER BY o.rowid",
+                        (now, now),
+                    ) as cursor:
+                        rows = await cursor.fetchall()
+                    row = min(
+                        (row for row in rows if row[1] not in in_flight),
+                        key=lambda row: last_attempt.get(row[1], -1),
+                        default=None,
                     )
-                    await database.commit()
-            if row is None:
-                await _wait_for(1.0, stop=stop, wakeup=wakeup)
-                continue
-            event_id, community, payload, _aggregate_key = row
-            try:
-                response = await client.post(
-                    str(bot.url),
-                    content=payload,
-                    headers={
-                        "Authorization": f"Bearer {bot.token.get_secret_value()}",
-                        "Idempotency-Key": event_id,
-                        "X-Community-Key": community,
-                        "Content-Type": "application/json",
-                    },
-                )
-                response.raise_for_status()
-            except httpx.HTTPError as exc:
-                if isinstance(exc, httpx.HTTPStatusError):
-                    logger.warning(
-                        "Bot delivery failed event_id=%s community=%s error=%s status=%s",
+                    if row is not None:
+                        if row[4] is not None:
+                            await database.execute(
+                                "UPDATE outbox SET aggregate_key = NULL WHERE event_id = ? AND community = ?",
+                                (row[0], row[1]),
+                            )
+                            await database.commit()
+                        in_flight.add(row[1])
+                        last_attempt[row[1]] = next(sequence)
+                    elif wakeup is not None:
+                        wakeup.clear()
+                if row is None:
+                    await _wait_for(1.0, stop=stop, wakeup=wakeup)
+                    continue
+                event_id, community, payload, key, _aggregate_key = row
+                try:
+                    try:
+                        response = await client.post(
+                            str(bot.url),
+                            content=payload,
+                            headers={
+                                "Authorization": f"Bearer {bot.token.get_secret_value()}",
+                                "Idempotency-Key": key,
+                                "X-Community-Key": community,
+                                "Content-Type": "application/json",
+                            },
+                        )
+                        response.raise_for_status()
+                    except httpx.HTTPError as exc:
+                        if isinstance(exc, httpx.HTTPStatusError):
+                            logger.warning(
+                                "Bot delivery failed event_id=%s community=%s error=%s status=%s",
+                                event_id,
+                                community,
+                                type(exc).__name__,
+                                exc.response.status_code,
+                            )
+                        else:
+                            logger.warning(
+                                "Bot delivery failed event_id=%s community=%s error=%s",
+                                event_id,
+                                community,
+                                type(exc).__name__,
+                            )
+                        delay = min(retries.get(key, 0.5) * 2, 60.0)
+                        retries[key] = delay
+                        async with lock:
+                            await database.execute(
+                                "UPDATE outbox SET available_at = ?, aggregate_key = NULL WHERE event_id = ? AND community = ?",
+                                (time.time() + delay, event_id, community),
+                            )
+                            await database.commit()
+                        continue
+                    async with lock:
+                        await database.execute(
+                            "DELETE FROM outbox WHERE event_id = ? AND community = ?",
+                            (event_id, community),
+                        )
+                        await database.commit()
+                    logger.info(
+                        "Bot delivery succeeded event_id=%s community=%s",
                         event_id,
                         community,
-                        type(exc).__name__,
-                        exc.response.status_code,
                     )
-                else:
-                    logger.warning(
-                        "Bot delivery failed event_id=%s community=%s error=%s",
-                        event_id,
-                        community,
-                        type(exc).__name__,
-                    )
-                await _wait_for(delay, stop=stop)
-                delay = min(delay * 2, 60.0)
-                continue
-            async with lock:
-                await database.execute(
-                    "DELETE FROM outbox WHERE event_id = ?", (event_id,)
-                )
-                await database.commit()
-            logger.info(
-                "Bot delivery succeeded event_id=%s community=%s", event_id, community
-            )
-            delay = 1.0
+                    retries.pop(key, None)
+                finally:
+                    async with lock:
+                        in_flight.remove(community)
+
+        async with asyncio.TaskGroup() as group:
+            for _ in range(4):
+                group.create_task(worker())
