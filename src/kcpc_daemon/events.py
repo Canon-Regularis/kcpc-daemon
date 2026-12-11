@@ -4,23 +4,18 @@ import hashlib
 import json
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
-from kcpc_daemon.config import RouteConfig
+from kcpc_daemon.config import CODE_COURT_TYPES, RouteConfig
 
 
 class FeedEvent(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    type: StrictStr
-    id: StrictStr
+    type: StrictStr = Field(min_length=1)
+    id: StrictStr = Field(min_length=1)
     data: dict[str, object] | None
-    token: StrictStr
-
-
-CODE_COURT_TYPES = frozenset(
-    {"contests", "state", "problems", "teams", "submissions", "judgements", "awards"}
-)
+    token: StrictStr = Field(min_length=1)
 
 
 class NormalizedEvent(BaseModel):

@@ -53,6 +53,7 @@ async def run_feed(
                             if len(line) > MAX_EVENT_LINE_BYTES:
                                 raise ValueError("Feed event line too long")
                             if not line.strip():
+                                delay = 1.0
                                 continue
                             event = FeedEvent.model_validate(
                                 json.loads(
@@ -87,8 +88,16 @@ async def run_feed(
                 ValueError,
                 RecursionError,
             ) as exc:
-                logger.warning(
-                    "Feed error feed_id=%s error=%s", feed.id, type(exc).__name__
-                )
+                if isinstance(exc, httpx.HTTPStatusError):
+                    logger.warning(
+                        "Feed error feed_id=%s error=%s status=%s",
+                        feed.id,
+                        type(exc).__name__,
+                        exc.response.status_code,
+                    )
+                else:
+                    logger.warning(
+                        "Feed error feed_id=%s error=%s", feed.id, type(exc).__name__
+                    )
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60.0)
