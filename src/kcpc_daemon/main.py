@@ -9,9 +9,11 @@ from pathlib import Path
 import aiosqlite
 import yaml
 from aiohttp import web
+from pydantic import ValidationError
 
 from kcpc_daemon.config import Config, load_config
 from kcpc_daemon.feed import run_feed
+from kcpc_daemon.outbox import deliver, initialize
 
 logger = logging.getLogger(__name__)
 
@@ -23,25 +25,32 @@ async def health(_request: web.Request) -> web.Response:
 async def serve(config: Config, stop: asyncio.Event) -> None:
     config.database_path.parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(config.database_path) as database:
-        await database.execute(
-            "CREATE TABLE IF NOT EXISTS feed_cursors "
-            "(feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
-        )
-        await database.commit()
+        await initialize(database)
+        lock = asyncio.Lock()
+        wakeup = asyncio.Event()
         app = web.Application()
         app.router.add_get("/health", health)
         runner = web.AppRunner(app, handle_signals=False)
         await runner.setup()
-        tasks: list[asyncio.Task[None]] = []
+        feed_tasks: list[asyncio.Task[None]] = []
+        deliver_task: asyncio.Task[None] | None = None
         stop_task: asyncio.Task[bool] | None = None
         try:
             site = web.TCPSite(runner, config.host, config.port)
             await site.start()
             logger.info("Daemon listening on %s:%s", config.host, config.port)
-            tasks = [
-                asyncio.create_task(run_feed(feed, database, config.routes))
+            feed_tasks = [
+                asyncio.create_task(
+                    run_feed(feed, database, config.routes, lock, wakeup=wakeup)
+                )
                 for feed in config.feeds
             ]
+            tasks = list(feed_tasks)
+            if config.bot is not None:
+                deliver_task = asyncio.create_task(
+                    deliver(database, lock, config.bot, wakeup=wakeup, stop=stop)
+                )
+                tasks.append(deliver_task)
             stop_task = asyncio.create_task(stop.wait())
             done, _ = await asyncio.wait(
                 [stop_task, *tasks], return_when=asyncio.FIRST_COMPLETED
@@ -50,9 +59,20 @@ async def serve(config: Config, stop: asyncio.Event) -> None:
                 task.result()
         finally:
             logger.info("Shutting down")
-            for task in tasks:
+            stop.set()
+            for task in feed_tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*feed_tasks, return_exceptions=True)
+            if deliver_task is not None and not deliver_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(deliver_task), timeout=5.0)
+                except TimeoutError:
+                    deliver_task.cancel()
+                    await asyncio.gather(deliver_task, return_exceptions=True)
+                except BaseException:
+                    deliver_task.cancel()
+                    await asyncio.gather(deliver_task, return_exceptions=True)
+                    raise
             if stop_task is not None:
                 stop_task.cancel()
                 await asyncio.gather(stop_task, return_exceptions=True)
@@ -79,7 +99,11 @@ def main() -> None:
     args = parser.parse_args()
     try:
         config = load_config(args.config)
-    except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+    except ValidationError as exc:
+        parser.exit(2, f"Invalid configuration: {exc.json(include_input=False)}\n")
+    except yaml.YAMLError:
+        parser.exit(2, "Invalid configuration: malformed YAML\n")
+    except (OSError, ValueError, TypeError) as exc:
         parser.exit(2, f"Invalid configuration: {exc}\n")
     logging.basicConfig(
         level=config.log_level,
