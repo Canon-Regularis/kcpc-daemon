@@ -1,17 +1,26 @@
+"""Tests for Bachelier downtime catch-up summarization and replay markers."""
+
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
+import aiohttp
 import aiosqlite
+import pytest
 from aiohttp import web
 
-from kcpc_daemon.config import FeedConfig, RouteConfig
+from kcpc_daemon import outbox
+from kcpc_daemon.config import BotConfig, Config, FeedConfig, RouteConfig
 from kcpc_daemon.events import FeedEvent, normalize
 from kcpc_daemon.feed import run_feed
+from kcpc_daemon.main import serve
 from kcpc_daemon.outbox import initialize, record_event, set_catch_up
 
 
 async def test_catch_up_survives_restart_and_replay(tmp_path: Path) -> None:
+    """Partial catch-up summaries persist across restarts and deduplicate replays."""
     path = tmp_path / "db"
     lock = asyncio.Lock()
     async with aiosqlite.connect(path) as db:
@@ -59,7 +68,7 @@ async def test_catch_up_survives_restart_and_replay(tmp_path: Path) -> None:
         async with db.execute(
             "SELECT community, payload FROM outbox ORDER BY rowid"
         ) as cursor:
-            rows = await cursor.fetchall()
+            rows = list(await cursor.fetchall())
         assert len(rows) == 4
         assert [json.loads(payload)["type"] for _, payload in rows[:2]] == [
             "market_events",
@@ -77,78 +86,74 @@ async def test_catch_up_survives_restart_and_replay(tmp_path: Path) -> None:
 
 async def test_feed_markers_release_one_snapshot_after_reconnect(
     tmp_path: Path,
+    start_server: Callable[[web.Application], Awaitable[int]],
 ) -> None:
-    requested = []
+    """Replay start/end control lines collapse telemetry across reconnects."""
+    requested: list[str | None] = []
     finished = asyncio.Event()
 
     async def feed(request: web.Request) -> web.Response:
         token = request.query.get("since_token")
         requested.append(token)
         if token is None:
-            lines = [
-                {"type": "_kcpc_replay_start"},
+            lines: list[dict[str, Any]] = [
+                {"type": "_kcpc_replay_start", "ts": 1},
                 {"type": "prices", "id": "ABC", "data": {"price": 10}, "token": "1"},
             ]
         else:
             lines = [
                 {"type": "prices", "id": "ABC", "data": {"price": 11}, "token": "2"},
-                {"type": "_kcpc_replay_end"},
+                {"type": "_kcpc_replay_end", "ts": 2},
             ]
             finished.set()
         return web.Response(text="".join(json.dumps(line) + "\n" for line in lines))
 
     app = web.Application()
     app.router.add_get("/", feed)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    assert site._server is not None
-    port = site._server.sockets[0].getsockname()[1]
-    try:
-        async with aiosqlite.connect(tmp_path / "db") as db:
-            await initialize(db)
-            task = asyncio.create_task(
-                run_feed(
-                    FeedConfig(
-                        id="trading",
-                        url=f"http://127.0.0.1:{port}/",
-                        source="bachelier",
-                        catch_up=True,
-                    ),
-                    db,
-                    [RouteConfig(competition_id="trading", community="alpha")],
-                )
+    port = await start_server(app)
+    async with aiosqlite.connect(tmp_path / "db") as db:
+        await initialize(db)
+        task = asyncio.create_task(
+            run_feed(
+                FeedConfig(
+                    id="trading",
+                    url=f"http://127.0.0.1:{port}/",
+                    source="bachelier",
+                    catch_up=True,
+                ),
+                db,
+                [RouteConfig(competition_id="trading", community="alpha")],
             )
-            try:
-                await asyncio.wait_for(finished.wait(), 5)
-                async with asyncio.timeout(5):
-                    while True:
-                        async with db.execute("SELECT payload FROM outbox") as cursor:
-                            row = await cursor.fetchone()
-                        if row:
-                            break
-                        await asyncio.sleep(0.01)
-                assert json.loads(row[0])["data"] == {
-                    "count": 2,
-                    "items": {"ABC": {"price": 11}},
-                }
-                assert requested[:2] == [None, "1"]
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-    finally:
-        await runner.cleanup()
+        )
+        try:
+            await asyncio.wait_for(finished.wait(), 5)
+            row = None
+            async with asyncio.timeout(5):
+                while True:
+                    async with db.execute("SELECT payload FROM outbox") as cursor:
+                        row = await cursor.fetchone()
+                    if row:
+                        break
+                    await asyncio.sleep(0.01)
+            assert row is not None
+            assert json.loads(row[0])["data"] == {
+                "count": 2,
+                "items": {"ABC": {"price": 11}},
+            }
+            assert requested[:2] == [None, "1"]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_catch_up_through_running_daemon(tmp_path: Path) -> None:
-    import socket
-
-    from kcpc_daemon.config import BotConfig, Config
-    from kcpc_daemon.main import serve
-
+async def test_catch_up_through_running_daemon(
+    tmp_path: Path,
+    free_port: Callable[[], int],
+    start_server: Callable[[web.Application], Awaitable[int]],
+) -> None:
+    """Lifecycle events deliver during catch-up while telemetry waits for replay end."""
     release = asyncio.Event()
-    received: list[dict] = []
+    received: list[dict[str, Any]] = []
 
     async def feed(request: web.Request) -> web.StreamResponse:
         response = web.StreamResponse()
@@ -175,17 +180,9 @@ async def test_catch_up_through_running_daemon(tmp_path: Path) -> None:
     app = web.Application()
     app.router.add_get("/feed", feed)
     app.router.add_post("/bot", bot)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    assert site._server is not None
-    port = site._server.sockets[0].getsockname()[1]
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        daemon_port = sock.getsockname()[1]
+    port = await start_server(app)
     config = Config(
-        port=daemon_port,
+        port=free_port(),
         database_path=tmp_path / "db",
         feeds=[
             FeedConfig(
@@ -215,23 +212,15 @@ async def test_catch_up_through_running_daemon(tmp_path: Path) -> None:
         release.set()
         stop.set()
         await asyncio.wait_for(task, 5)
-        await runner.cleanup()
 
 
 async def test_catch_up_chunking_collision_safety_and_metrics(
-    tmp_path: Path, monkeypatch: object, caplog: object
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    free_port: Callable[[], int],
 ) -> None:
-    import socket
-
-    import aiohttp
-    import pytest
-
-    from kcpc_daemon import outbox
-    from kcpc_daemon.config import Config
-    from kcpc_daemon.main import serve
-
-    assert isinstance(monkeypatch, pytest.MonkeyPatch)
-    assert isinstance(caplog, pytest.LogCaptureFixture)
+    """Catch-up chunks large snapshots, ignores outbox collisions, and warns if stranded."""
     monkeypatch.setattr(outbox, "MAX_SNAPSHOT_ITEMS", 2)
 
     with pytest.raises(ValueError, match="bachelier"):
@@ -254,12 +243,11 @@ async def test_catch_up_chunking_collision_safety_and_metrics(
             assert ev is not None
             events.append(ev)
             await record_event(db, lock, "trading", str(idx), ev, ["alpha"], 60, True)
-        # Verify chunked into 2 rows in catch_up_snapshots before release
         async with db.execute("SELECT count(*) FROM catch_up_snapshots") as cursor:
             assert await cursor.fetchone() == (2,)
-        # Seed a conflicting row in outbox to confirm set_catch_up(False) won't crash-loop
         await db.execute(
-            "INSERT INTO outbox (event_id, community, payload, delivery_key) VALUES (?, ?, ?, ?)",
+            "INSERT INTO outbox (event_id, community, payload, delivery_key) "
+            "VALUES (?, ?, ?, ?)",
             (events[0].event_id, "alpha", "{}", "existing-key"),
         )
         await db.commit()
@@ -269,7 +257,6 @@ async def test_catch_up_chunking_collision_safety_and_metrics(
         async with db.execute("SELECT count(*) FROM catch_up_snapshots") as cursor:
             assert await cursor.fetchone() == (0,)
 
-        # Seed stranded catch-up state for a feed that has catch_up=False
         await set_catch_up(db, lock, "stranded", True)
         ev_extra = normalize(
             "stranded",
@@ -279,9 +266,7 @@ async def test_catch_up_chunking_collision_safety_and_metrics(
         assert ev_extra is not None
         await record_event(db, lock, "stranded", "99", ev_extra, ["alpha"], 60, True)
 
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    port = free_port()
     stop = asyncio.Event()
     with caplog.at_level("WARNING"):
         task = asyncio.create_task(

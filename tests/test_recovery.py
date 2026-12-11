@@ -2,26 +2,26 @@
 
 import asyncio
 import json
-import socket
 import sys
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 from aiohttp import web
 
 
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-async def test_daemon_kill_restart_during_bot_outage(tmp_path: Path) -> None:
+async def test_daemon_kill_restart_during_bot_outage(
+    tmp_path: Path,
+    free_port: Callable[[], int],
+    start_server: Callable[[web.Application], Awaitable[int]],
+) -> None:
+    """Queued deliveries and cursors survive SIGKILL during a Bot outage."""
     bot_up = False
     restarted = False
     delivered = asyncio.Event()
     failed_attempt = asyncio.Event()
-    received: list[dict] = []
+    received: list[dict[str, Any]] = []
     requested: list[str | None] = []
 
     async def feed(request: web.Request) -> web.Response:
@@ -43,26 +43,22 @@ async def test_daemon_kill_restart_during_bot_outage(tmp_path: Path) -> None:
     app = web.Application()
     app.router.add_get("/feed", feed)
     app.router.add_post("/bot", bot)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    assert site._server is not None
-    port = site._server.sockets[0].getsockname()[1]
+    port = await start_server(app)
     db_path = tmp_path / "daemon.db"
     config = tmp_path / "config.yaml"
-    config.write_text(f"""port: {free_port()}
-database_path: {db_path}
-feeds:
-  - id: contest
-    url: http://127.0.0.1:{port}/feed
-routes:
-  - competition_id: contest
-    community: club
-bot:
-  url: http://127.0.0.1:{port}/bot
-  token: secret
-""")
+    config.write_text(
+        f"port: {free_port()}\n"
+        f"database_path: {db_path}\n"
+        "feeds:\n"
+        "  - id: contest\n"
+        f"    url: http://127.0.0.1:{port}/feed\n"
+        "routes:\n"
+        "  - competition_id: contest\n"
+        "    community: club\n"
+        "bot:\n"
+        f"  url: http://127.0.0.1:{port}/bot\n"
+        "  token: secret\n"
+    )
     process = None
     try:
         process = await asyncio.create_subprocess_exec(
@@ -113,4 +109,3 @@ bot:
         if process is not None and process.returncode is None:
             process.terminate()
             await asyncio.wait_for(process.wait(), 5)
-        await runner.cleanup()

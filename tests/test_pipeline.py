@@ -2,11 +2,11 @@
 
 import asyncio
 import json
-import socket
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 import aiohttp
-import aiosqlite
 from aiohttp import web
 
 from kcpc_daemon.config import BotConfig, Config, FeedConfig, RouteConfig
@@ -14,8 +14,14 @@ from kcpc_daemon.main import serve
 from kcpc_daemon.outbox import delivery_key
 
 
-async def test_contest_reaches_mock_bot(tmp_path: Path) -> None:
-    received: list[tuple[dict, str, str]] = []
+async def test_contest_reaches_mock_bot(
+    tmp_path: Path,
+    free_port: Callable[[], int],
+    start_server: Callable[[web.Application], Awaitable[int]],
+    wait_outbox_empty: Callable[..., Awaitable[None]],
+) -> None:
+    """Contest events survive Bot 503 retries and feed replay without duplicates."""
+    received: list[tuple[dict[str, Any], str, str]] = []
     completed = asyncio.Event()
     requests: list[str | None] = []
     replay_processed = asyncio.Event()
@@ -54,15 +60,8 @@ async def test_contest_reaches_mock_bot(tmp_path: Path) -> None:
     app = web.Application()
     app.router.add_get("/feed", feed)
     app.router.add_post("/bot", bot)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    assert site._server is not None
-    port = site._server.sockets[0].getsockname()[1]
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        daemon_port = sock.getsockname()[1]
+    port = await start_server(app)
+    daemon_port = free_port()
     config = Config(
         port=daemon_port,
         database_path=tmp_path / "daemon.sqlite",
@@ -85,17 +84,9 @@ async def test_contest_reaches_mock_bot(tmp_path: Path) -> None:
             "sub-1",
             "contest",
         )
-        assert key == delivery_key(event["event_id"], "club")
+        assert key == delivery_key(event["event_id"], community)
         assert community == "club"
-        async with aiosqlite.connect(config.database_path) as database:
-            async with asyncio.timeout(5):
-                while True:
-                    async with database.execute(
-                        "SELECT count(*) FROM outbox"
-                    ) as cursor:
-                        if await cursor.fetchone() == (0,):
-                            break
-                    await asyncio.sleep(0.01)
+        await wait_outbox_empty(config.database_path)
         assert len(received) == 2
         assert received[0] == received[1]
         async with (
@@ -106,4 +97,3 @@ async def test_contest_reaches_mock_bot(tmp_path: Path) -> None:
     finally:
         stop.set()
         await asyncio.wait_for(task, 5)
-        await runner.cleanup()

@@ -8,8 +8,12 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 from kcpc_daemon.config import BACHELIER_TYPES, CODE_COURT_TYPES, RouteConfig
 
+TELEMETRY_TYPES = frozenset({"prices", "trades"})
+
 
 class FeedEvent(BaseModel):
+    """Raw event object parsed from a CLICS-style NDJSON feed."""
+
     model_config = ConfigDict(extra="allow")
 
     type: StrictStr = Field(min_length=1)
@@ -18,10 +22,9 @@ class FeedEvent(BaseModel):
     token: StrictStr = Field(min_length=1)
 
 
-TELEMETRY_TYPES = frozenset({"prices", "trades"})
-
-
 class NormalizedEvent(BaseModel):
+    """Stable normalized event payload delivered to KCPC Bot."""
+
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     event_id: str
@@ -37,9 +40,9 @@ def normalize(
     event: FeedEvent,
     source: Literal["code_court", "bachelier"] = "code_court",
 ) -> NormalizedEvent | None:
-    if event.type not in (
-        CODE_COURT_TYPES if source == "code_court" else BACHELIER_TYPES
-    ):
+    """Normalize a supported feed event, or return None for ignored types."""
+    allowed = CODE_COURT_TYPES if source == "code_court" else BACHELIER_TYPES
+    if event.type not in allowed:
         return None
     identity = json.dumps([competition_id, event.token], ensure_ascii=False).encode()
     return NormalizedEvent(
@@ -53,6 +56,7 @@ def normalize(
 
 
 def route(event: NormalizedEvent, routes: list[RouteConfig]) -> list[str]:
+    """Return matching community keys for a normalized event."""
     return [
         item.community
         for item in routes
