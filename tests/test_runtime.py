@@ -256,3 +256,85 @@ def test_monitor_keeps_activity_when_connection_changes() -> None:
     monitor.connected.add("contest")
     assert not monitor.alive("contest")
     assert monitor.activity["contest"] == last_activity
+
+
+async def test_metrics_groups_families_and_ignores_corrupt_feed_activity(
+    tmp_path: Path,
+) -> None:
+    from aiohttp import web
+
+    release = asyncio.Event()
+    bad_hits = asyncio.Event()
+
+    async def healthy(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse()
+        await response.prepare(request)
+        await response.write(b"\n")
+        await release.wait()
+        return response
+
+    async def corrupt(_request: web.Request) -> web.Response:
+        bad_hits.set()
+        return web.Response(text="not-json\n")
+
+    app = web.Application()
+    app.router.add_get("/ok1", healthy)
+    app.router.add_get("/ok2", healthy)
+    app.router.add_get("/bad", corrupt)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    feed_port = site._server.sockets[0].getsockname()[1]
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    config = Config(
+        port=port,
+        database_path=tmp_path / "db",
+        feeds=[
+            FeedConfig(id="f1", url=f"http://127.0.0.1:{feed_port}/ok1"),
+            FeedConfig(id="f2", url=f"http://127.0.0.1:{feed_port}/ok2"),
+            FeedConfig(id="bad", url=f"http://127.0.0.1:{feed_port}/bad"),
+        ],
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(serve(config, stop))
+    try:
+        await asyncio.wait_for(bad_hits.wait(), 5)
+        async with aiohttp.ClientSession() as session:
+            async with asyncio.timeout(5):
+                while True:
+                    async with session.get(
+                        f"http://127.0.0.1:{port}/metrics"
+                    ) as response:
+                        text = await response.text()
+                    if (
+                        'kcpc_feed_idle_seconds{feed_id="f1"}' in text
+                        and 'kcpc_feed_idle_seconds{feed_id="f2"}' in text
+                    ):
+                        break
+                    await asyncio.sleep(0.02)
+            assert 'kcpc_feed_idle_seconds{feed_id="bad"}' not in text
+            # Verify metric families are grouped contiguously (not interleaved)
+            connected_idxs = [
+                i
+                for i, line in enumerate(text.splitlines())
+                if line.startswith("kcpc_feed_connected{")
+            ]
+            idle_idxs = [
+                i
+                for i, line in enumerate(text.splitlines())
+                if line.startswith("kcpc_feed_idle_seconds{")
+            ]
+            assert len(connected_idxs) == 3
+            assert len(idle_idxs) == 2
+            assert max(connected_idxs) < min(idle_idxs)
+            assert "# TYPE kcpc_feed_connected gauge" in text
+            assert "# TYPE kcpc_handoff_failures_total counter" in text
+    finally:
+        release.set()
+        stop.set()
+        await asyncio.wait_for(task, 5)
+        await runner.cleanup()
