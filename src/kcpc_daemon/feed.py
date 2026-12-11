@@ -26,6 +26,8 @@ async def run_feed(
     routes: list[RouteConfig] | None = None,
     lock: asyncio.Lock | None = None,
     monitor: Monitor | None = None,
+    *,
+    wakeup: asyncio.Event | None = None,
 ) -> None:
     """Reconnect forever; only validated events advance the durable cursor."""
     delay = 1.0
@@ -58,23 +60,44 @@ async def run_feed(
                         monitor.active.discard(feed.id)
                     buffer = b""
                     async for chunk in response.aiter_bytes():
-                        if monitor is not None:
-                            monitor.touch(feed.id)
                         buffer += chunk
                         while b"\n" in buffer:
                             line, buffer = buffer.split(b"\n", 1)
                             if len(line) > MAX_EVENT_LINE_BYTES:
                                 raise ValueError("Feed event line too long")
                             if not line.strip():
+                                if monitor is not None:
+                                    monitor.touch(feed.id)
+                                delay = 1.0
                                 continue
                             raw = json.loads(
                                 line.decode("utf-8"), parse_constant=reject_constant
                             )
-                            if feed.catch_up and raw == {"type": "_kcpc_replay_start"}:
-                                await set_catch_up(database, lock, feed.id, True)
+                            if (
+                                feed.catch_up
+                                and isinstance(raw, dict)
+                                and "token" not in raw
+                                and raw.get("type") == "_kcpc_replay_start"
+                            ):
+                                await set_catch_up(
+                                    database, lock, feed.id, True, wakeup=wakeup
+                                )
+                                if monitor is not None:
+                                    monitor.touch(feed.id)
+                                delay = 1.0
                                 continue
-                            if feed.catch_up and raw == {"type": "_kcpc_replay_end"}:
-                                await set_catch_up(database, lock, feed.id, False)
+                            if (
+                                feed.catch_up
+                                and isinstance(raw, dict)
+                                and "token" not in raw
+                                and raw.get("type") == "_kcpc_replay_end"
+                            ):
+                                await set_catch_up(
+                                    database, lock, feed.id, False, wakeup=wakeup
+                                )
+                                if monitor is not None:
+                                    monitor.touch(feed.id)
+                                delay = 1.0
                                 continue
                             event = FeedEvent.model_validate(raw)
                             normalized = normalize(feed.id, event, feed.source)
@@ -90,6 +113,7 @@ async def run_feed(
                                 communities,
                                 feed.aggregation_seconds,
                                 feed.catch_up,
+                                wakeup=wakeup,
                             )
                             logger.info(
                                 "Feed event received competition_id=%s object_id=%s type=%s community=%s event_id=%s",
@@ -99,6 +123,8 @@ async def run_feed(
                                 communities,
                                 normalized.event_id if normalized else None,
                             )
+                            if monitor is not None:
+                                monitor.touch(feed.id)
                             delay = 1.0
                         if len(buffer) > MAX_EVENT_LINE_BYTES:
                             raise ValueError("Feed event line too long")
@@ -109,9 +135,17 @@ async def run_feed(
                 ValueError,
                 RecursionError,
             ) as exc:
-                logger.warning(
-                    "Feed error feed_id=%s error=%s", feed.id, type(exc).__name__
-                )
+                if isinstance(exc, httpx.HTTPStatusError):
+                    logger.warning(
+                        "Feed error feed_id=%s error=%s status=%s",
+                        feed.id,
+                        type(exc).__name__,
+                        exc.response.status_code,
+                    )
+                else:
+                    logger.warning(
+                        "Feed error feed_id=%s error=%s", feed.id, type(exc).__name__
+                    )
             finally:
                 if monitor is not None:
                     monitor.connected.discard(feed.id)

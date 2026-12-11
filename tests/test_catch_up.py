@@ -216,3 +216,91 @@ async def test_catch_up_through_running_daemon(tmp_path: Path) -> None:
         stop.set()
         await asyncio.wait_for(task, 5)
         await runner.cleanup()
+
+
+async def test_catch_up_chunking_collision_safety_and_metrics(
+    tmp_path: Path, monkeypatch: object, caplog: object
+) -> None:
+    import socket
+
+    import aiohttp
+    import pytest
+
+    from kcpc_daemon import outbox
+    from kcpc_daemon.config import Config
+    from kcpc_daemon.main import serve
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    assert isinstance(caplog, pytest.LogCaptureFixture)
+    monkeypatch.setattr(outbox, "MAX_SNAPSHOT_ITEMS", 2)
+
+    with pytest.raises(ValueError, match="bachelier"):
+        FeedConfig(id="contest", url="https://example.com/feed", catch_up=True)
+
+    db_path = tmp_path / "db"
+    lock = asyncio.Lock()
+    async with aiosqlite.connect(db_path) as db:
+        await initialize(db)
+        await set_catch_up(db, lock, "trading", True)
+        events = []
+        for idx in range(3):
+            ev = normalize(
+                "trading",
+                FeedEvent(
+                    type="trades", id=f"tr-{idx}", data={"qty": idx}, token=str(idx)
+                ),
+                "bachelier",
+            )
+            assert ev is not None
+            events.append(ev)
+            await record_event(db, lock, "trading", str(idx), ev, ["alpha"], 60, True)
+        # Verify chunked into 2 rows in catch_up_snapshots before release
+        async with db.execute("SELECT count(*) FROM catch_up_snapshots") as cursor:
+            assert await cursor.fetchone() == (2,)
+        # Seed a conflicting row in outbox to confirm set_catch_up(False) won't crash-loop
+        await db.execute(
+            "INSERT INTO outbox (event_id, community, payload, delivery_key) VALUES (?, ?, ?, ?)",
+            (events[0].event_id, "alpha", "{}", "existing-key"),
+        )
+        await db.commit()
+        await set_catch_up(db, lock, "trading", False)
+        async with db.execute("SELECT count(*) FROM outbox") as cursor:
+            assert await cursor.fetchone() == (2,)
+        async with db.execute("SELECT count(*) FROM catch_up_snapshots") as cursor:
+            assert await cursor.fetchone() == (0,)
+
+        # Seed stranded catch-up state for a feed that has catch_up=False
+        await set_catch_up(db, lock, "stranded", True)
+        ev_extra = normalize(
+            "stranded",
+            FeedEvent(type="prices", id="XYZ", data={"p": 1}, token="99"),
+            "bachelier",
+        )
+        assert ev_extra is not None
+        await record_event(db, lock, "stranded", "99", ev_extra, ["alpha"], 60, True)
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    stop = asyncio.Event()
+    with caplog.at_level("WARNING"):
+        task = asyncio.create_task(
+            serve(Config(port=port, database_path=db_path), stop)
+        )
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with asyncio.timeout(5):
+                    while True:
+                        try:
+                            async with session.get(
+                                f"http://127.0.0.1:{port}/metrics"
+                            ) as response:
+                                text = await response.text()
+                                break
+                        except aiohttp.ClientConnectorError:
+                            await asyncio.sleep(0.02)
+            assert "kcpc_catch_up_snapshots_depth 1" in text
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, 5)
+    assert "stranded" in caplog.text
