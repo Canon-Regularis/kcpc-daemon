@@ -17,6 +17,7 @@ from pydantic import (
 CODE_COURT_TYPES = frozenset(
     {"contests", "state", "problems", "teams", "submissions", "judgements", "awards"}
 )
+BACHELIER_TYPES = frozenset({"prices", "trades", "market_events", "leaderboard"})
 
 
 class FeedConfig(BaseModel):
@@ -25,6 +26,8 @@ class FeedConfig(BaseModel):
     id: str = Field(min_length=1)
     url: HttpUrl
     read_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
+    source: Literal["code_court", "bachelier"] = "code_court"
+    aggregation_seconds: int = Field(default=60, ge=1)
 
 
 class RouteConfig(BaseModel):
@@ -83,9 +86,13 @@ class Config(BaseModel):
             raise ValueError("only one route per competition is supported")
         feeds_by_id = {feed.id: feed for feed in self.feeds}
         for route in self.routes:
-            if route.competition_id not in feeds_by_id:
+            feed = feeds_by_id.get(route.competition_id)
+            if feed is None:
                 raise ValueError("route competition_id must match a feed id")
-            unknown = sorted(set(route.event_types) - CODE_COURT_TYPES)
+            allowed = (
+                CODE_COURT_TYPES if feed.source == "code_court" else BACHELIER_TYPES
+            )
+            unknown = sorted(set(route.event_types) - allowed)
             if unknown:
                 raise ValueError(
                     f"unsupported event_types for route: {', '.join(unknown)}"

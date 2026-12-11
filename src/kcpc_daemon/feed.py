@@ -68,7 +68,7 @@ async def run_feed(
                                     line.decode("utf-8"), parse_constant=reject_constant
                                 )
                             )
-                            normalized = normalize(feed.id, event)
+                            normalized = normalize(feed.id, event, feed.source)
                             community = (
                                 route(normalized, routes or []) if normalized else None
                             )
@@ -79,6 +79,7 @@ async def run_feed(
                                 event.token,
                                 normalized,
                                 community,
+                                feed.aggregation_seconds,
                                 wakeup=wakeup,
                             )
                             logger.info(
