@@ -1,6 +1,6 @@
 # KCPC Daemon
 
-KCPC Daemon is the planned bridge from competition event feeds to KCPC Bot. It can consume CLICS-style feeds and resume after disconnects; event routing and delivery are not implemented yet.
+KCPC Daemon is the bridge from competition event feeds to KCPC Bot. It consumes CLICS-style feeds, resumes after disconnects, normalizes and routes events, and delivers them from an SQLite outbox to KCPC Bot.
 
 ## Run locally
 

@@ -142,12 +142,14 @@ async def test_fanout_and_legacy_outbox_migration(tmp_path: Path) -> None:
 
 async def test_failed_community_does_not_block_others(tmp_path: Path) -> None:
     received: list[str] = []
+    failed = asyncio.Event()
     succeeded = asyncio.Event()
 
     async def bot(request: web.Request) -> web.Response:
         community = request.headers["X-Community-Key"]
         received.append(community)
         if community == "bad":
+            failed.set()
             return web.Response(status=503)
         succeeded.set()
         return web.Response(status=204)
@@ -175,8 +177,10 @@ async def test_failed_community_does_not_block_others(tmp_path: Path) -> None:
                 )
             )
             try:
-                await asyncio.wait_for(succeeded.wait(), 0.8)
-                assert received[:2] == ["bad", "good"]
+                await asyncio.wait_for(
+                    asyncio.gather(failed.wait(), succeeded.wait()), 0.8
+                )
+                assert set(received[:2]) == {"bad", "good"}
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -303,6 +307,150 @@ async def test_waiting_community_runs_before_slow_retries(tmp_path: Path) -> Non
             finally:
                 for gate in release.values():
                     gate.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await runner.cleanup()
+
+
+async def test_wal_mode_wakeup_and_graceful_drain(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    attempts = 0
+
+    async def bot(_request: web.Request) -> web.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return web.Response(status=503)
+        started.set()
+        await release.wait()
+        return web.Response(status=204)
+
+    app = web.Application()
+    app.router.add_post("/ingest", bot)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        async with aiosqlite.connect(tmp_path / "db") as db:
+            await initialize(db)
+            async with db.execute("PRAGMA journal_mode") as cursor:
+                mode = await cursor.fetchone()
+            assert mode is not None and mode[0].lower() == "wal"
+            lock = asyncio.Lock()
+            wakeup = asyncio.Event()
+            stop = asyncio.Event()
+            with caplog.at_level("WARNING"):
+                task = asyncio.create_task(
+                    deliver(
+                        db,
+                        lock,
+                        BotConfig(url=f"http://127.0.0.1:{port}/ingest", token="sec"),
+                        wakeup=wakeup,
+                        stop=stop,
+                    )
+                )
+                await asyncio.sleep(0.05)
+                event = normalize(
+                    "contest", FeedEvent(type="teams", id="a", data={}, token="1")
+                )
+                assert event is not None
+                await record_event(
+                    db, lock, "contest", "1", event, ["club"], wakeup=wakeup
+                )
+                await asyncio.wait_for(started.wait(), 3)
+                stop.set()
+                release.set()
+                await asyncio.wait_for(task, 3)
+            async with db.execute("SELECT count(*) FROM outbox") as cursor:
+                assert await cursor.fetchone() == (0,)
+        assert "status=503" in caplog.text
+    finally:
+        release.set()
+        await runner.cleanup()
+
+
+async def test_pending_snapshot_does_not_block_immediate_events_for_same_community(
+    tmp_path: Path,
+) -> None:
+    delivered: list[str] = []
+    done = asyncio.Event()
+
+    async def bot(request: web.Request) -> web.Response:
+        body = await request.json()
+        delivered.append(body["type"])
+        if len(delivered) == 2:
+            done.set()
+        return web.Response(status=204)
+
+    app = web.Application()
+    app.router.add_post("/", bot)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        async with aiosqlite.connect(tmp_path / "db") as db:
+            await initialize(db)
+            lock = asyncio.Lock()
+            wakeup = asyncio.Event()
+            price = normalize(
+                "trading",
+                FeedEvent(type="prices", id="ABC", data={"p": 1}, token="1"),
+                "bachelier",
+            )
+            market = normalize(
+                "trading",
+                FeedEvent(type="market_events", id="open", data={}, token="2"),
+                "bachelier",
+            )
+            submission = normalize(
+                "contest",
+                FeedEvent(type="submissions", id="s1", data={}, token="1"),
+            )
+            assert price is not None and market is not None and submission is not None
+            await record_event(
+                db, lock, "trading", "1", price, ["alpha"], 60, wakeup=wakeup
+            )
+            await record_event(
+                db, lock, "trading", "2", market, ["alpha"], 60, wakeup=wakeup
+            )
+            await record_event(
+                db, lock, "contest", "1", submission, ["alpha"], 60, wakeup=wakeup
+            )
+            # Confirm delivery query uses idx_outbox_community
+            async with db.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT o.event_id, o.community, o.payload, o.delivery_key, o.aggregate_key "
+                "FROM outbox AS o WHERE o.available_at <= ? AND NOT EXISTS "
+                "(SELECT 1 FROM outbox AS earlier WHERE earlier.community = o.community "
+                "AND earlier.rowid < o.rowid "
+                "AND (earlier.aggregate_key IS NULL OR earlier.available_at <= ?)) "
+                "ORDER BY o.rowid",
+                (0.0, 0.0),
+            ) as cursor:
+                plan = " ".join(str(row) for row in await cursor.fetchall())
+            assert "idx_outbox_community" in plan
+            task = asyncio.create_task(
+                deliver(
+                    db,
+                    lock,
+                    BotConfig(url=f"http://127.0.0.1:{port}/", token="secret"),
+                    wakeup=wakeup,
+                )
+            )
+            try:
+                await asyncio.wait_for(done.wait(), 2)
+                assert delivered == ["market_events", "submissions"]
+            finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
     finally:

@@ -88,10 +88,20 @@ def test_duplicate_feed_ids_rejected() -> None:
         )
 
 
+def test_non_finite_read_timeout_rejected() -> None:
+    with pytest.raises(ValueError):
+        FeedConfig(
+            id="x",
+            url="http://localhost/feed",
+            read_timeout_seconds=float("inf"),
+        )
+
+
 @pytest.mark.parametrize(
     "invalid",
     [
         b'{"type":"teams","token":"bad"}',
+        b'{"type":"teams","id":"x","data":{},"token":""}',
         b'{"type":"teams","id":"x","data":{"x":NaN},"token":"bad"}',
         b'{"type":"teams","id":"\xff","data":{},"token":"bad"}',
         b'{"type":"teams","id":"x","data":'
@@ -236,4 +246,49 @@ async def test_silent_feed_times_out_and_reconnects(tmp_path: Path) -> None:
                 await asyncio.gather(task, return_exceptions=True)
     finally:
         release.set()
+        await runner.cleanup()
+
+
+async def test_keepalive_resets_backoff_and_status_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls = 0
+    done = asyncio.Event()
+
+    async def feed(_request: web.Request) -> web.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return web.Response(status=503)
+        if calls == 2:
+            return web.Response(text="\n")
+        done.set()
+        return web.Response(text="\n")
+
+    app = web.Application()
+    app.router.add_get("/", feed)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    assert site._server is not None
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        async with aiosqlite.connect(tmp_path / "db") as db:
+            await db.execute(
+                "CREATE TABLE feed_cursors (feed_id TEXT PRIMARY KEY, token TEXT NOT NULL)"
+            )
+            await db.commit()
+            with caplog.at_level("WARNING"):
+                task = asyncio.create_task(
+                    run_feed(FeedConfig(id="x", url=f"http://127.0.0.1:{port}/"), db)
+                )
+                try:
+                    # 1s after 503 + 1s after keepalive (would be 2s without reset)
+                    await asyncio.wait_for(done.wait(), 2.8)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        assert "status=503" in caplog.text
+    finally:
         await runner.cleanup()
